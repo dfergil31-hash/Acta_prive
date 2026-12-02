@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Acta Play</title>
+<meta name="theme-color" content="#1f3a5f">
+<style>
+:root{--bg:#f6f4ef;--card:#fff;--ink:#1d1d1f;--muted:#6b6b70;--accent:#1f3a5f;--rec:#c0392b;--line:#e3e0d8}
+@media (prefers-color-scheme:dark){:root{--bg:#141414;--card:#1f1f1f;--ink:#f2f2f2;--muted:#a0a0a5;--accent:#7fa7d9;--rec:#ff6b5b;--line:#333}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.45}
+main{max-width:640px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:1.6rem;margin:4px 0 2px}
+.sub{color:var(--muted);margin:0 0 18px;font-size:.95rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+button,.btn{appearance:none;border:0;border-radius:12px;padding:14px 16px;font-size:1rem;font-weight:600;cursor:pointer;width:100%;display:block;text-align:center}
+.primary{background:var(--accent);color:#fff}
+.rec{background:var(--rec);color:#fff}
+.ghost{background:transparent;color:var(--accent);border:1px solid var(--line)}
+button:disabled{opacity:.5}
+.row{display:flex;gap:10px;margin-top:10px}
+.row>*{flex:1}
+#timer{font-variant-numeric:tabular-nums;font-size:2.2rem;text-align:center;margin:6px 0 10px}
+#status{font-size:.95rem;color:var(--muted);min-height:1.4em}
+progress{width:100%;height:8px}
+textarea{width:100%;min-height:260px;border:1px solid var(--line);border-radius:10px;padding:12px;font:inherit;background:var(--bg);color:var(--ink)}
+select{width:100%;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit}
+label{font-size:.9rem;color:var(--muted);display:block;margin-bottom:6px}
+.note{font-size:.85rem;color:var(--muted)}
+input[type=file]{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Acta Play</h1>
+<p class="sub">Graba la reunión y pásala a texto dentro de tu celular. El audio no sale del teléfono.</p>
+
+<div class="card">
+  <label for="model">Calidad de transcripción</label>
+  <select id="model">
+    <option value="Xenova/whisper-tiny">Rápida (menos precisa)</option>
+    <option value="Xenova/whisper-base" selected>Normal (recomendada)</option>
+    <option value="Xenova/whisper-small">Alta (muy lenta, pesa más)</option>
+  </select>
+  <p class="note">La primera vez descarga el modelo (entre 40 y 250 MB). Hazlo con wifi. Después queda guardado en el celular.</p>
+</div>
+
+<div class="card">
+  <div id="timer">00:00</div>
+  <button id="recBtn" class="rec">● Grabar reunión</button>
+  <div class="row">
+    <label class="btn ghost" for="file" style="margin:0;color:var(--accent)">Subir un audio</label>
+    <input id="file" type="file" accept="audio/*,video/*">
+  </div>
+  <audio id="player" controls style="width:100%;margin-top:12px;display:none"></audio>
+  <button id="transBtn" class="primary" style="margin-top:12px" disabled>Pasar a texto</button>
+  <p id="status"></p>
+  <progress id="prog" max="100" value="0" style="display:none"></progress>
+</div>
+
+<div class="card">
+  <label for="out">Transcripción</label>
+  <textarea id="out" placeholder="Aquí aparece el texto de la reunión."></textarea>
+  <div class="row">
+    <button id="copyBtn" class="ghost">Copiar</button>
+    <button id="dlBtn" class="ghost">Descargar .txt</button>
+  </div>
+  <div class="row"><button id="dlAudio" class="ghost" disabled>Guardar audio</button></div>
+</div>
+<p class="note">Consejo: deja la pantalla encendida mientras graba y mientras transcribe. Una reunión larga puede tardar bastante en pasar a texto.</p>
+</main>
+
+<script type="module">
+import { pipeline, env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+env.allowLocalModels = false;
+
+const $ = id => document.getElementById(id);
+let recorder = null, chunks = [], audioBlob = null, t0 = 0, tick = null, wakeLock = null;
+let asr = null, loadedModel = null, busy = false;
+
+function fmt(s){ s = Math.floor(s); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60;
+  return (h ? String(h).padStart(2,'0') + ':' : '') + String(m).padStart(2,'0') + ':' + String(x).padStart(2,'0'); }
+function status(t){ $('status').textContent = t; }
+async function keepAwake(){ try { wakeLock = await navigator.wakeLock?.request('screen'); } catch(e){} }
+function release(){ try { wakeLock?.release(); } catch(e){} wakeLock = null; }
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && (recorder?.state === 'recording' || busy)) keepAwake();
+});
+
+function setAudio(blob){
+  audioBlob = blob;
+  const p = $('player'); p.src = URL.createObjectURL(blob); p.style.display = 'block';
+  $('transBtn').disabled = false; $('dlAudio').disabled = false;
+}
+
+$('recBtn').onclick = async () => {
+  if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    chunks = []; recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => {
+      stream.getTracks().forEach(t => t.stop()); clearInterval(tick); release();
+      setAudio(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }));
+      $('recBtn').textContent = '● Grabar otra';
+      status('Grabación lista. Toca "Pasar a texto".');
+    };
+    recorder.start(1000); t0 = Date.now();
+    tick = setInterval(() => $('timer').textContent = fmt((Date.now() - t0) / 1000), 500);
+    $('recBtn').textContent = '■ Detener'; status('Grabando…'); keepAwake();
+  } catch(e) { status('No pude usar el micrófono. Revisa el permiso del navegador.'); }
+};
+
+$('file').onchange = e => { const f = e.target.files[0]; if (f) { setAudio(f); status('Audio cargado: ' + f.name); } };
+
+async function decode(blob){
+  const buf = await blob.arrayBuffer();
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  const audio = await ctx.decodeAudioData(buf);
+  let data;
+  if (audio.numberOfChannels > 1) {
+    const a = audio.getChannelData(0), b = audio.getChannelData(1);
+    data = new Float32Array(a.length);
+    for (let i = 0; i < a.length; i++) data[i] = (a[i] + b[i]) / 2;
+  } else data = audio.getChannelData(0);
+  ctx.close();
+  return data;
+}
+
+async function getModel(name){
+  if (asr && loadedModel === name) return asr;
+  const prog = $('prog'); prog.style.display = 'block'; prog.value = 0;
+  const files = {};
+  status('Cargando el modelo…');
+  asr = await pipeline('automatic-speech-recognition', name, {
+    progress_callback: p => {
+      if (p.status === 'progress' && p.total) {
+        files[p.file] = [p.loaded, p.total];
+        let l = 0, t = 0; for (const k in files) { l += files[k][0]; t += files[k][1]; }
+        prog.value = t ? l / t * 100 : 0;
+        status('Descargando modelo… ' + Math.round(prog.value) + '%');
+      }
+    }
+  });
+  loadedModel = name;
+  return asr;
+}
+
+$('transBtn').onclick = async () => {
+  if (!audioBlob || busy) return;
+  busy = true; $('transBtn').disabled = true; $('recBtn').disabled = true; keepAwake();
+  try {
+    status('Preparando el audio…');
+    const data = await decode(audioBlob);
+    const mins = data.length / 16000 / 60;
+    const model = await getModel($('model').value);
+    $('prog').style.display = 'none';
+    status(`Transcribiendo ${mins.toFixed(1)} min de audio… no cierres esta pestaña.`);
+    const start = Date.now();
+    const r = await model(data, { language: 'spanish', task: 'transcribe', chunk_length_s: 30, stride_length_s: 5, return_timestamps: true });
+    let text = '';
+    if (r.chunks && r.chunks.length) text = r.chunks.map(c => `[${fmt(c.timestamp[0] || 0)}] ${c.text.trim()}`).join('\n');
+    else text = (r.text || '').trim();
+    $('out').value = text;
+    status(`Listo. Tardó ${fmt((Date.now() - start) / 1000)}.`);
+  } catch(e) {
+    console.error(e); status('Algo falló: ' + (e.message || e));
+  } finally {
+    busy = false; $('transBtn').disabled = false; $('recBtn').disabled = false;
+    $('prog').style.display = 'none'; release();
+  }
+};
+
+function download(blob, name){ const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); }
+const stamp = () => new Date().toISOString().slice(0,16).replace(/[:T]/g, '-');
+$('copyBtn').onclick = async () => { try { await navigator.clipboard.writeText($('out').value); status('Texto copiado.'); } catch(e) { $('out').select(); } };
+$('dlBtn').onclick = () => download(new Blob([$('out').value], { type: 'text/plain' }), 'reunion-' + stamp() + '.txt');
+$('dlAudio').onclick = () => audioBlob && download(audioBlob, 'reunion-' + stamp() + (audioBlob.type.includes('mp4') ? '.m4a' : '.webm'));
+</script>
+</body>
+</html>
